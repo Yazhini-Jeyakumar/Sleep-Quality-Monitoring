@@ -21,6 +21,21 @@ function showToast(message){
   showToast._t = setTimeout(()=> toast.classList.remove("show"), 2500);
 }
 
+function friendlyError(err){
+  const code = err && err.code ? err.code : "";
+  const map = {
+    "auth/invalid-credential": "Wrong email or password.",
+    "auth/invalid-email": "Please enter a valid email address.",
+    "auth/email-already-in-use": "This email is already registered. Try logging in.",
+    "auth/weak-password": "Password must be at least 6 characters.",
+    "auth/network-request-failed": "No internet connection (or Firebase is blocked on this network).",
+    "auth/too-many-requests": "Too many attempts. Please wait a minute and try again.",
+    "permission-denied": "Database permission denied. Check your Firestore rules.",
+    "unavailable": "Cannot reach the database. Check your internet connection."
+  };
+  return map[code] || (err && err.message ? err.message.replace("Firebase:", "").trim() : "Something went wrong.");
+}
+
 /* ============================================================
    STEP 1: Screen navigation — wired first, with zero
    dependency on Firebase, so the UI always responds even if
@@ -64,7 +79,6 @@ document.querySelectorAll("nav ul li[data-page]").forEach(item=>{
 });
 
 console.log("[SleepWell] Navigation listeners attached.");
-
 /* ============================================================
    STEP 2: Load Firebase functions dynamically. If this import
    fails for any reason, the error is logged clearly instead of
@@ -120,9 +134,12 @@ $("signupBtn")?.addEventListener("click", async ()=>{
     $("signupBtn").disabled = true;
     await registerUser(name, email, password, age, gender, height, weight, targetSleep);
     showToast("Account created!");
+    // The auth listener fires BEFORE the profile document is written, so the
+    // first dashboard load has no name. Reload now that the profile exists.
+    await loadDashboard();
   }catch(err){
     console.error("[SleepWell] Signup error:", err);
-    showToast(err.message.replace("Firebase:","").trim());
+    showToast(friendlyError(err));
   }finally{
     $("signupBtn").disabled = false;
   }
@@ -148,12 +165,11 @@ $("loginBtn")?.addEventListener("click", async ()=>{
     await loginUser(email, password);
   }catch(err){
     console.error("[SleepWell] Login error:", err);
-    showToast(err.message.replace("Firebase:","").trim());
+    showToast(friendlyError(err));
   }finally{
     $("loginBtn").disabled = false;
   }
 });
-
 /* ============================================================
    Logout
 ============================================================ */
@@ -204,12 +220,12 @@ async function loadDashboard(){
   $("streak").textContent = "🔥 Loading…";
   $("stressLevel").textContent = "…";
 
-  const profile = await getUserProfile();
-  $("greeting").textContent = profile
-    ? `${greetingByTime()}, ${profile.name}`
-    : greetingByTime();
-
   try{
+    const profile = await getUserProfile();
+    $("greeting").textContent = profile
+      ? `${greetingByTime()}, ${profile.name}`
+      : greetingByTime();
+
     const allSleepRecords = await getSleepRecords();
     console.log("[SleepWell] loadDashboard: got", allSleepRecords.length, "sleep records");
 
@@ -244,7 +260,7 @@ async function loadDashboard(){
     console.log("[SleepWell] loadDashboard: done.");
   }catch(err){
     console.error("[SleepWell] loadDashboard FAILED:", err);
-    showToast("Could not load your data. Check console (F12) for details.");
+    showToast(friendlyError(err));
     $("sleepHours").textContent = "—";
     $("sleepScore").textContent = "—";
     $("streak").textContent = "🔥 — Days";
@@ -372,7 +388,7 @@ $("saveBedTime")?.addEventListener("click", async ()=>{
     currentPendingRecord = { id: newId, bedTimeISO: bedISO, status: "pending" };
   }catch(err){
     console.error("[SleepWell] Save bed time error:", err);
-    showToast("Could not log bed time — check your connection");
+    showToast(friendlyError(err));
     // Roll back the optimistic UI change
     show($("goingToSleepCard"));
     hide($("wakingUpCard"));
@@ -382,7 +398,8 @@ $("saveBedTime")?.addEventListener("click", async ()=>{
 });
 
 $("saveWakeTime")?.addEventListener("click", async ()=>{
-  if(!completeSleepRecord || !currentPendingRecord) return showToast("Backend not available.");
+  if(!completeSleepRecord) return showToast("Backend not available.");
+  if(!currentPendingRecord || !currentPendingRecord.id) return showToast("Still saving your bed time — try again in a moment.");
 
   const wakeValue = $("wakeTimeInput").value;
   if(!wakeValue){
@@ -394,21 +411,25 @@ $("saveWakeTime")?.addEventListener("click", async ()=>{
   const recordId = currentPendingRecord.id;
   const bedISO = currentPendingRecord.bedTimeISO;
 
-  // Instant UI update
+  if(new Date(wakeISO) <= new Date(bedISO)){
+    showToast("Wake time must be after your bed time.");
+    return;
+  }
+
   $("saveWakeTime").disabled = true;
-  show($("goingToSleepCard"));
-  hide($("wakingUpCard"));
-  $("bedTimeInput").value = toDatetimeLocalValue(new Date());
-  showToast("Sleep record saved!");
-  currentPendingRecord = null;
 
   try{
     await completeSleepRecord(recordId, wakeISO, bedISO);
+    show($("goingToSleepCard"));
+    hide($("wakingUpCard"));
+    $("bedTimeInput").value = toDatetimeLocalValue(new Date());
+    currentPendingRecord = null;
+    showToast("Sleep record saved!");
     // Refresh dashboard numbers in the background — no need to block the UI on this
     loadDashboard();
   }catch(err){
     console.error("[SleepWell] Save wake time error:", err);
-    showToast("Could not save sleep record — check your connection");
+    showToast(friendlyError(err));
   }finally{
     $("saveWakeTime").disabled = false;
   }
@@ -433,6 +454,7 @@ document.querySelectorAll(".stressBtn").forEach(btn=>{
     try{
       await saveStress(level);
       showToast(`Stress level saved: ${level}`);
+      loadDashboard();
     }catch(err){
       console.error("[SleepWell] Save stress error:", err);
       showToast("Could not save stress level");
@@ -454,7 +476,8 @@ async function renderWeeklyReport(){
   const last7 = records.slice(0, 7).reverse();
 
   const labels = last7.map(r=>{
-    const d = r.createdAt && r.createdAt.toDate ? r.createdAt.toDate() : new Date();
+    const d = r.wakeTimeISO ? new Date(r.wakeTimeISO)
+      : (r.createdAt && r.createdAt.toDate ? r.createdAt.toDate() : new Date());
     return d.toLocaleDateString(undefined, { weekday: "short" });
   });
   const hours = last7.map(r => r.sleepHours);
@@ -494,10 +517,6 @@ async function renderWeeklyReport(){
 $("downloadPDF")?.addEventListener("click", ()=>{
   window.print();
 });
-
-/* ============================================================
-   Relax: Meditation timer (5 minutes, with pulsing circle)
-============================================================ */
 
 /* ============================================================
    Relax: Meditation timer (5 minutes, with pulsing circle)

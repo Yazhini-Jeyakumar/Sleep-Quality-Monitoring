@@ -17,11 +17,21 @@ import {
   getDocs,
   query,
   where,
-  orderBy,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 console.log("[SleepWell] firebase.js loaded.");
+
+// Newest first, sorted in the browser. Using where() + orderBy() on different
+// fields in Firestore needs a composite index (the query fails until you
+// create it), so we sort here instead.
+function millis(r){
+  if (r.createdAt && r.createdAt.toMillis) return r.createdAt.toMillis();
+  return Date.now(); // just-written record whose server timestamp isn't resolved yet
+}
+function newestFirst(list){
+  return list.sort((a, b) => millis(b) - millis(a));
+}
 
 // Register
 export async function registerUser(name, email, password, age, gender, height, weight, targetSleep) {
@@ -127,14 +137,13 @@ export async function getPendingSleepRecord() {
 
   const q = query(collection(db, "sleepRecords"),
     where("uid", "==", auth.currentUser.uid),
-    where("status", "==", "pending"),
-    orderBy("createdAt", "desc"));
+    where("status", "==", "pending"));
 
   const snap = await getDocs(q);
   if (snap.empty) return null;
 
-  const d = snap.docs[0];
-  return { id: d.id, ...d.data() };
+  const list = newestFirst(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+  return list[0];
 }
 
 // Step 2: user woke up — completes the pending record
@@ -142,8 +151,8 @@ export async function completeSleepRecord(recordId, wakeTimeISO, bedTimeISO) {
   if (!auth.currentUser) return;
 
   const bed = new Date(bedTimeISO);
-  let wake = new Date(wakeTimeISO);
-  if (wake <= bed) wake = new Date(wake.getTime() + 24 * 60 * 60 * 1000);
+  const wake = new Date(wakeTimeISO);
+  if (wake <= bed) throw new Error("Wake time must be after your bed time.");
 
   const mins = Math.floor((wake - bed) / 60000);
   const hrs = +(mins / 60).toFixed(2);
@@ -177,17 +186,15 @@ export async function saveStress(level) {
 export async function getSleepRecords() {
   if (!auth.currentUser) return [];
   const q = query(collection(db, "sleepRecords"),
-    where("uid", "==", auth.currentUser.uid),
-    orderBy("createdAt", "desc"));
+    where("uid", "==", auth.currentUser.uid));
   const snap = await getDocs(q);
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  return newestFirst(snap.docs.map(d => ({ id: d.id, ...d.data() })));
 }
 
 export async function getStressRecords() {
   if (!auth.currentUser) return [];
   const q = query(collection(db, "stressRecords"),
-    where("uid", "==", auth.currentUser.uid),
-    orderBy("createdAt", "desc"));
+    where("uid", "==", auth.currentUser.uid));
   const snap = await getDocs(q);
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  return newestFirst(snap.docs.map(d => ({ id: d.id, ...d.data() })));
 }
